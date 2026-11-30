@@ -33,9 +33,19 @@ loop; each tick runs at most one short query, only when POLL_SEC has elapsed.
 A fresh short-lived DB connection is opened per poll so a dropped MySQL
 connection (the issue being monitored) can never wedge the resolver.
 
+Backup fallback (Nov 2026): DB_COIL_ID_SYNC was receiving "not found" every
+minute while DB_COIL_ID_BACKUP had the real coil ID. When the sync table says
+NOT FOUND, the latest BACKUP row is used instead, but only if it is fresh
+(CREATED_AT within COIL_ID_BACKUP_MAX_AGE_SEC). An ID from BACKUP that equals
+the previous coil's ID is ALWAYS treated as "keep fetching" (in both branches),
+because the backup can still be holding the previous coil's ID.
+
 Env-tunable (set in MANAGE.py QProcess env block if needed):
-  COIL_ID_POLL_SEC     default 5
-  COIL_ID_SYNC_TABLE   default DB_COIL_ID_SYNC
+  COIL_ID_POLL_SEC              default 5
+  COIL_ID_SYNC_TABLE            default DB_COIL_ID_SYNC
+  COIL_ID_USE_BACKUP            default 1   (0 = old behaviour, sync table only)
+  COIL_ID_BACKUP_TABLE          default DB_COIL_ID_BACKUP
+  COIL_ID_BACKUP_MAX_AGE_SEC    default 300
 """
 
 import os
@@ -54,6 +64,14 @@ _NOT_FOUND_TOKENS = {"", "NONE", "NULL", "NA", "N/A", "NOT FOUND", "NOT_FOUND", 
 
 # Latest row of the sync table. Assumes the same ID column as DB_COIL_ID_SYNC_LOG.
 FETCH_SQL = f"SELECT COIL_ID FROM {SYNC_TABLE} ORDER BY ID DESC LIMIT 1"
+
+# Backup fallback: latest BACKUP row, only if it was written recently
+USE_BACKUP = os.getenv("COIL_ID_USE_BACKUP", "1").strip() not in ("0", "false", "False", "")
+BACKUP_TABLE = os.getenv("COIL_ID_BACKUP_TABLE", "DB_COIL_ID_BACKUP")
+BACKUP_MAX_AGE_SEC = int(float(os.getenv("COIL_ID_BACKUP_MAX_AGE_SEC", "300")))
+BACKUP_FETCH_SQL = (f"SELECT COIL_ID FROM {BACKUP_TABLE} "
+                    f"WHERE CREATED_AT >= NOW() - INTERVAL %s SECOND "
+                    f"ORDER BY ID DESC LIMIT 1")
 
 # TRIGGER.py inserts the MILL_RUNS row (COIL_ID = NOT_FOUND) before start()
 UPDATE_SQL = "UPDATE MILL_RUNS SET COIL_ID = %s WHERE CYCLE_UID = %s"
@@ -134,7 +152,7 @@ class CoilIdResolver:
         self._polls += 1
 
         try:
-            cid = _normalise(self._fetch_latest())
+            cid, source = self._fetch_with_fallback()
         except Exception as e:
             self.log.error(f"[COIL_ID] Fetch failed for {self.cycle_uid} "
                            f"(poll {self._polls}): {e}")
@@ -144,12 +162,13 @@ class CoilIdResolver:
         if self.first_fetch is None:
             self.first_fetch = "NOT_FOUND" if cid is None else "COIL_ID"
             self.log.info(f"[COIL_ID] {self.cycle_uid}: first fetch = "
-                          f"{cid if cid else 'NOT FOUND'} (prev coil = {self.prev_coil_id})")
+                          f"{cid if cid else 'NOT FOUND'} [{source}] (prev coil = {self.prev_coil_id})")
 
         if cid is None:
             keep_fetching, state = True, "NOT FOUND"                      # both branches
-        elif self.first_fetch == "COIL_ID" and cid == self.prev_coil_id:
-            keep_fetching, state = True, f"same as previous coil {cid}"   # branch 2
+        elif cid == self.prev_coil_id and (self.first_fetch == "COIL_ID" or source == BACKUP_TABLE):
+            # branch 2 / or backup still holding the previous coil's ID
+            keep_fetching, state = True, f"same as previous coil {cid} [{source}]"
         else:
             keep_fetching = False   # branch 1: any coil ID / branch 2: new coil ID
 
@@ -171,7 +190,7 @@ class CoilIdResolver:
         self.prev_coil_id = cid
         self._save_prev(cid)
         self.active = False
-        self.log.info(f"[COIL_ID] {self.cycle_uid} -> {cid} "
+        self.log.info(f"[COIL_ID] {self.cycle_uid} -> {cid} from {source} "
                       f"(resolved after {time.time() - self._t0:.0f}s, {self._polls} polls)")
         return cid
 
@@ -199,6 +218,33 @@ class CoilIdResolver:
             return row[0] if row else None
         finally:
             conn.close()
+
+    def _fetch_backup(self):
+        conn = _connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(BACKUP_FETCH_SQL, (BACKUP_MAX_AGE_SEC,))
+            row = cur.fetchone()
+            cur.close()
+            return row[0] if row else None
+        finally:
+            conn.close()
+
+    def _fetch_with_fallback(self):
+        """Return (clean coil ID or None, source table). Sync table first;
+        if it says NOT FOUND, try a fresh row from the backup table.
+        A sync-table error is raised as before; a backup error just logs."""
+        cid = _normalise(self._fetch_latest())
+        if cid is not None or not USE_BACKUP:
+            return cid, SYNC_TABLE
+        try:
+            bid = _normalise(self._fetch_backup())
+        except Exception as e:
+            self.log.error(f"[COIL_ID] Backup fetch failed for {self.cycle_uid}: {e}")
+            return None, SYNC_TABLE
+        if bid is None:
+            return None, SYNC_TABLE
+        return bid, BACKUP_TABLE
 
     def _update_db(self, cycle_uid, coil_id):
         conn = _connect()
