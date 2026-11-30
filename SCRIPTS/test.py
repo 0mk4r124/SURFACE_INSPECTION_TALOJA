@@ -676,11 +676,11 @@ from PIL import Image, ImageDraw, ImageFont
 # =========================================================================
 # SETTINGS - edit these
 # =========================================================================
-CYCLE_UID = "ROLL_20261029133729"          # <-- put the cycle UID here
+CYCLE_UID = "ROLL_20261126143835"          # <-- put the cycle UID here
 
 # Same as MAP_MIN_CONF in WEB_APP/static/js/script.js (NOT api/views.py, which has W: 90).
 # Change here when script.js changes.
-MAP_MIN_CONF = {"W": 95, "O": 90, "S": 90, "D": 95}   # types not listed (C) export at any score
+MAP_MIN_CONF = {"W": 95, "O": 90, "S": 95, "D": 95}   # types not listed (C) export at any score
 EXPORT_TYPES = ["W", "D", "S"]    # modal filter buttons left ON (all by default)
 
 DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
