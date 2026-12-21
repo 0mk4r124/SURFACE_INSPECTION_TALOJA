@@ -1,7 +1,6 @@
 import cv2
 import gc
 import os
-import pymysql
 import time
 import threading
 import traceback
@@ -25,7 +24,7 @@ cv2.setNumThreads(1)
 
 LOCATION = "TALOJA"
 CAMERA_CONFIGS = {
-    "24521939": {
+    "26112336": {
         # ------------------------------------------------------------------
         # EXPOSURE controls motion blur. FRAME_RATE does not.
         # At 30 fps the frame period is 33333 us, so even a 5 us exposure has
@@ -56,7 +55,7 @@ CAMERA_CONFIGS = {
         #
         # Move down ONE ROW AT A TIME and check p99.9 stays near its old value.
         # ------------------------------------------------------------------
-        "EXPOSURE": 350.0,          # paired with GAIN below - do not change alone
+        "EXPOSURE": 1000.0,          # paired with GAIN below - do not change alone
         "GAIN": 17.0,                # dB. 6=2x, 9.5=3x, 12=4x, 15.6=6x, 19.9=~9.9x (was 350us @ 17.0dB)
         "GAMMA_ENABLE": False,      # linear response for inspection
         # ------------------------------------------------------------------
@@ -78,7 +77,7 @@ CAMERA_CONFIGS = {
 
         # 30 fps: matches what SINGLE_LIVE_LOGIC can infer in real time
         # (was 70.0). Each frame now covers ~2.3x more strip length.
-        "FRAME_RATE": 30.0,
+        "FRAME_RATE": 10.0,
         "PIXEL_FORMAT": "BayerRG8",
         "PACKET_SIZE": 7000,
         "PACKET_DELAY": 10,
@@ -88,7 +87,7 @@ CAMERA_CONFIGS = {
     },
 }
 
-BASE_FILE_PATH = os.environ.get('BASE_FILE_PATH', '/home/hindalco_surface_inspection/insightzz/SURFACE_INSPECTION_TALOJA/')
+BASE_FILE_PATH = os.environ.get('BASE_FILE_PATH', '/home/omkar/INSIGHTZZ/PROJECTS/TALOJA/SURFACE_INSPECTION_TALOJA/')
 
 TEMP_PATH = os.path.join(BASE_FILE_PATH, "DEBUGS", "TEMP_IMG")
 RAW_PATH = os.path.join(BASE_FILE_PATH, "DEBUGS", "RAW_IMG")
@@ -96,7 +95,7 @@ LOGS_PATH = os.path.join(BASE_FILE_PATH, "DEBUGS", "LOGS")
 
 # Database configuration
 db_user = os.environ.get('db_user', "root")
-db_pass = os.environ.get('db_pass', "insightzz@123")
+db_pass = os.environ.get('db_pass', "1234")
 db_host = os.environ.get('db_host', "127.0.0.1")
 db_name = os.environ.get('db_name', "SURFACE_INSPECTION_TALOJA")
 
