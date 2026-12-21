@@ -79,6 +79,9 @@ CAMERA_CONFIGS = {
         # (was 70.0). Each frame now covers ~2.3x more strip length.
         "FRAME_RATE": 10.0,
         "PIXEL_FORMAT": "BayerRG8",
+        # True  -> save colour (BGR) JPEGs - needed for the red-light trial.
+        # False -> grey, as production / current models expect.
+        "COLOR_OUTPUT": True,
         "PACKET_SIZE": 7000,
         "PACKET_DELAY": 10,
         "THROUGHPUT": 700000000,

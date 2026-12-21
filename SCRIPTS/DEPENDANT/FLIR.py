@@ -26,6 +26,10 @@ class FlirCamera:
         self.cam_dict = {}      # serial -> camera object
         self.config = {}        # serial -> config dict
         self.acquiring = set()  # serials currently acquiring
+        # False (default) = old behaviour, Bayer -> single-channel GREY.
+        # True            = Bayer -> 3-channel BGR colour (lighting trials).
+        # Turned on by "COLOR_OUTPUT": True in any CAMERA_CONFIGS entry.
+        self.color_output = False
 
     def __enter__(self):
         return self
@@ -36,6 +40,9 @@ class FlirCamera:
     def set_config(self, serial_number: str, config: dict):
         # Keep a copy; user-level code may set PACKET_SIZE, PACKET_DELAY, FRAME_RATE, THROUGHPUT
         self.config[serial_number] = config.copy()
+        if config.get("COLOR_OUTPUT", False):
+            self.color_output = True
+        print(f"FLIR output mode: {'COLOUR (BGR)' if self.color_output else 'GREY'}")
         return True, None
 
     def initialize(self, serial_number: str):
@@ -405,12 +412,20 @@ class FlirCamera:
         except Exception:
             return False
 
+    # Spinnaker "BayerRG" = R at pixel (0,0) (RGGB). OpenCV names Bayer codes
+    # from the 2nd row/2nd col, so RGGB is cv2.COLOR_BayerBG2BGR - NOT
+    # BayerRG2BGR, which would silently swap red and blue.
+    def _demosaic_rg8(self, arr):
+        if self.color_output:
+            return cv2.cvtColor(arr, cv2.COLOR_BayerBG2BGR)
+        return cv2.cvtColor(arr, cv2.COLOR_BayerRG2GRAY)
+
     def converter(self, image_result):
         pf = image_result.GetPixelFormat()
         if pf == PySpin.PixelFormat_Mono8:
             return image_result.GetNDArray().copy()
         if pf == PySpin.PixelFormat_BayerRG8:
-            return cv2.cvtColor(image_result.GetNDArray(), cv2.COLOR_BayerRG2GRAY)
+            return self._demosaic_rg8(image_result.GetNDArray())
         converted = self.processor.Convert(image_result, PySpin.PixelFormat_BGR8)
         return converted.GetNDArray()
 
@@ -517,7 +532,7 @@ class FlirCamera:
         if pixel_format == PySpin.PixelFormat_Mono8:
             return arr
         if pixel_format == PySpin.PixelFormat_BayerRG8:
-            return cv2.cvtColor(arr, cv2.COLOR_BayerRG2GRAY)
+            return self._demosaic_rg8(arr)
         return arr
 
     def end_acquisition(self, serial_number: str):
