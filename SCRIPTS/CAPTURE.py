@@ -55,7 +55,7 @@ CAMERA_CONFIGS = {
         #
         # Move down ONE ROW AT A TIME and check p99.9 stays near its old value.
         # ------------------------------------------------------------------
-        "EXPOSURE": 1000.0,          # paired with GAIN below - do not change alone
+        "EXPOSURE": 200.0,          # paired with GAIN below - do not change alone
         "GAIN": 17.0,                # dB. 6=2x, 9.5=3x, 12=4x, 15.6=6x, 19.9=~9.9x (was 350us @ 17.0dB)
         "GAMMA_ENABLE": False,      # linear response for inspection
         # ------------------------------------------------------------------
@@ -82,7 +82,7 @@ CAMERA_CONFIGS = {
         # True  -> save colour (BGR) JPEGs - needed for the red-light trial.
         # False -> grey, as production / current models expect.
         "COLOR_OUTPUT": True,
-        "PACKET_SIZE": 7000,
+        "PACKET_SIZE": 8000,
         "PACKET_DELAY": 10,
         "THROUGHPUT": 700000000,
         "BUFFER_MODE": "OldestFirst",   # never silently drop frames
