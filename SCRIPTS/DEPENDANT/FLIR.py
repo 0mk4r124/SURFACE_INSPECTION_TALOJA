@@ -90,6 +90,21 @@ class FlirCamera:
             camNodeMap = cam.GetNodeMap()
             cfg = self.config.get(serial_number, {})
 
+            # If another program (SpinView, a second CAPTURE.py, a stuck
+            # process) already controls the camera, we only get read-only
+            # access: every camera setting is silently not writable and
+            # BeginAcquisition fails. Say so loudly instead of looping.
+            try:
+                acc = PySpin.CEnumerationPtr(cam.GetTLDeviceNodeMap().GetNode("DeviceAccessStatus"))
+                if PySpin.IsAvailable(acc) and PySpin.IsReadable(acc):
+                    acc_name = acc.GetCurrentEntry().GetSymbolic()
+                    print(f"DeviceAccessStatus for {serial_number}: {acc_name}")
+                    if acc_name not in ("OpenReadWrite", "ReadWrite"):
+                        print(f"WARNING: camera {serial_number} is NOT open read/write ({acc_name}). "
+                              "Another program has control - close SpinView / other CAPTURE.py.")
+            except Exception as e:
+                print(f"DeviceAccessStatus check failed: {e}")
+
             # --- Chunk data (optional, safe) ---
             try:
                 chunk_mode_active = PySpin.CBooleanPtr(camNodeMap.GetNode("ChunkModeActive"))
@@ -140,7 +155,12 @@ class FlirCamera:
             try:
                 resendFramesNode = PySpin.CBooleanPtr(tlStreamSetup.GetNode("StreamPacketResendEnable"))
                 if PySpin.IsAvailable(resendFramesNode) and PySpin.IsWritable(resendFramesNode):
-                    resendFramesNode.SetValue(False)
+                    # Default False = production behaviour. Set "PACKET_RESEND": True
+                    # in CAMERA_CONFIGS on a weak NIC / laptop where lost packets
+                    # otherwise drop whole frames (Incomplete image status: 3).
+                    resend_on = bool(cfg.get("PACKET_RESEND", False))
+                    resendFramesNode.SetValue(resend_on)
+                    print(f"StreamPacketResendEnable set to {resend_on}")
             except Exception:
                 pass
 
@@ -243,7 +263,7 @@ class FlirCamera:
                     applied_e = ExposureTime.GetValue()
                     print(f"Exposure requested {requested_e:.1f} us -> applied {applied_e:.1f} us "
                           f"(sensor range {e_min:.1f}-{e_max:.1f} us)")
-                    if applied_e > (requested_e + 0.5):
+                    if requested_e < e_min:
                         print(f"WARNING: sensor floor is {e_min:.1f} us - cannot go as short as "
                               f"{requested_e:.1f} us.")
                 elif PySpin.IsAvailable(ExposureTime):

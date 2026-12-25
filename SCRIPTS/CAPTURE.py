@@ -82,9 +82,10 @@ CAMERA_CONFIGS = {
         # True  -> save colour (BGR) JPEGs - needed for the red-light trial.
         # False -> grey, as production / current models expect.
         "COLOR_OUTPUT": True,
-        "PACKET_SIZE": 8000,
-        "PACKET_DELAY": 10,
-        "THROUGHPUT": 700000000,
+        "PACKET_SIZE": 1500,          # Jambe laptop: rule out jumbo-frame loss (was 8000)
+        "PACKET_DELAY": 5000,         # space packets out; plenty of slack at 10 fps (was 10)
+        "THROUGHPUT": 60000000,       # pace the camera below the 1 GbE ceiling (was 700000000)
+        "PACKET_RESEND": True,       # laptop NIC drops packets; resend instead of losing the frame
         "BUFFER_MODE": "OldestFirst",   # never silently drop frames
         "BUFFER_COUNT": 300,            # ~1.5 GB pinned, ~10 s slack @ 30 fps
     },
@@ -283,6 +284,7 @@ def process_capture(flir, mq_obj, logger):
         retries[cam_serial] = 0
         cam_objects[cam_serial], err = flir.start_acquisition(cam_serial)
         if err:
+            print(f"Failed to start acquisition for camera {cam_serial}: {err}")
             logger.error(f"Failed to start acquisition for camera {cam_serial}: {err}")
             return
 
