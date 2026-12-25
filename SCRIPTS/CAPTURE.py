@@ -82,7 +82,7 @@ CAMERA_CONFIGS = {
         # True  -> save colour (BGR) JPEGs - needed for the red-light trial.
         # False -> grey, as production / current models expect.
         "COLOR_OUTPUT": True,
-        "PACKET_SIZE": 1500,          # Jambe laptop: rule out jumbo-frame loss (was 8000)
+        "PACKET_SIZE": 8000,          # STREAM_DIAG: 8000 = 0 incomplete; 1500 overflows the 212 KB rmem buffer
         "PACKET_DELAY": 5000,         # space packets out; plenty of slack at 10 fps (was 10)
         "THROUGHPUT": 60000000,       # pace the camera below the 1 GbE ceiling (was 700000000)
         "PACKET_RESEND": True,       # laptop NIC drops packets; resend instead of losing the frame
