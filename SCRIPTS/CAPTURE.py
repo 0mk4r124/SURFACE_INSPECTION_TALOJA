@@ -114,6 +114,11 @@ SAVE_QUEUE_MAX  = int(os.environ.get('CAPTURE_SAVE_QUEUE', '512'))
 JPEG_QUALITY    = int(os.environ.get('CAPTURE_JPEG_QUALITY', '95'))
 HEALTH_INTERVAL = float(os.environ.get('CAPTURE_HEALTH_INTERVAL', '0.5'))
 DRAIN_TIMEOUT   = float(os.environ.get('CAPTURE_DRAIN_TIMEOUT', '60'))
+# Tell SINGLE_LIVE_LOGIC the NAME of every saved frame (never the image) so it
+# can read it at once instead of waiting to find it in a folder scan.
+FRAME_NOTICE    = os.environ.get('CAPTURE_FRAME_NOTICE', '1') == '1'
+NOTICE_EVERY    = float(os.environ.get('CAPTURE_NOTICE_EVERY', '0.02'))
+NOTICE_TOPIC    = "taloja/frames"
 
 logger = initializeLogger("CAPTURE", LOGS_PATH)
 
@@ -124,6 +129,7 @@ _saver_stop = threading.Event()
 _dropped = 0
 _saved = 0
 _stats_lock = threading.Lock()
+_saved_paths = queue.SimpleQueue()      # paths on disk, waiting to be announced
 
 
 def init_cameras(flir, serial_number, result_dict, logger):
@@ -164,8 +170,13 @@ def saver_worker(flir, logger):
             else:
                 ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
                 if ok:
-                    with open(path, "wb") as f:
+                    # write + rename: a reader never sees half a JPEG
+                    tmp = path + ".tmp"
+                    with open(tmp, "wb") as f:
                         f.write(buf.tobytes())
+                    os.replace(tmp, path)
+                    if FRAME_NOTICE:
+                        _saved_paths.put(path)
                     with _stats_lock:
                         _saved += 1
                 else:
@@ -249,6 +260,30 @@ def enqueue_save(path, arr, pf, logger):
         return False
 
 
+def notice_loop(mq_obj, logger):
+    """Announce saved frames in small groups: {"roll_num", "cam", "names"}.
+    A lost message is harmless - SINGLE_LIVE_LOGIC still rescans the folder."""
+    while True:
+        try:
+            paths = [_saved_paths.get()]
+            time.sleep(NOTICE_EVERY)
+            while len(paths) < 200:
+                try:
+                    paths.append(_saved_paths.get_nowait())
+                except queue.Empty:
+                    break
+            groups = {}
+            for p in paths:
+                folder, name = os.path.split(p)
+                roll_dir, cam = os.path.split(folder)
+                groups.setdefault((os.path.basename(roll_dir), cam), []).append(name)
+            for (roll, cam), names in groups.items():
+                mq_obj.publish(NOTICE_TOPIC, {"roll_num": roll, "cam": cam, "names": names})
+        except Exception:
+            logger.error(f"frame notice failed: {traceback.format_exc()}")
+            time.sleep(1)
+
+
 def publish_health(mq_obj, last_health):
     """Throttled health beat. Carries backpressure telemetry to HEALTH_MONITOR."""
     now_t = time.time()
@@ -268,12 +303,36 @@ def publish_health(mq_obj, last_health):
 # =========================================================================
 # Capture
 # =========================================================================
+MAX_RETRIES = 10
+
+
+def grab_loop(flir, cam, cam_serial, save_path, roll, stop_evt, failed, logger):
+    """One thread per camera: grab + memcpy + enqueue, nothing else, so a slow
+    or failing camera never holds up the others.
+    `roll` = {"num", "meta"}, replaced by the main loop as PLC values change."""
+    counter = 0
+    retries = 0
+    while not stop_evt.is_set():
+        arr, pf, err = flir.capture_raw(cam)
+        if err:
+            print(f"{err}")
+            logger.error(f"Capture error for camera {cam_serial}: {err}")
+            retries += 1
+            if retries > MAX_RETRIES:
+                failed[cam_serial] = err
+                return
+            continue
+        retries = 0
+        counter += 1
+        ts = datetime.now()
+        fname = f"{roll['num']}__{roll['meta']}__{counter}__{ts:%Y%m%d_%H%M%S_%f}.jpg"
+        enqueue_save(os.path.join(save_path, fname), arr, pf, logger)
+
+
 def process_capture(flir, mq_obj, logger):
 
     cam_objects = {}
     retries = {}
-    MAX_RETRIES = 10
-    counter = 0
     current_roll_num = ""
     last_health = 0.0
 
@@ -313,85 +372,96 @@ def process_capture(flir, mq_obj, logger):
                             os.makedirs(p, exist_ok=True)
                             save_paths[cs] = p
 
+                        # Drop frames buffered during idle (up to BUFFER_COUNT,
+                        # ~10 min old) so the coil's first saved frame is live.
+                        for cs in CAMERA_CONFIGS:
+                            try:
+                                n_stale = flir.flush_stream(cam_objects[cs])
+                                logger.info(f"Flushed {n_stale} stale buffered frames for camera {cs} "
+                                            f"before roll {roll_num}")
+                            except Exception:
+                                logger.error(f"flush_stream failed for camera {cs}: {traceback.format_exc()}")
+
                         # per-roll counters
                         loop_start = time.time()
                         with _stats_lock:
                             saved_at_start = _saved
                             dropped_at_start = _dropped
 
-                        while True:
-                            counter += 1
+                        roll = {"num": roll_num, "meta": "570_0_0_0_0"}
+                        grab_stop = threading.Event()
+                        grab_failed = {}
+                        grabbers = []
 
-                            data = mq_obj.data
-                            last_health = publish_health(mq_obj, last_health)
+                        try:
+                            while True:
+                                data = mq_obj.data
+                                last_health = publish_health(mq_obj, last_health)
 
-                            if data and data.get("_consumed") is not True:
-                                action = data.get("action", "")
-                                roll_num = data.get("roll_num", roll_num)
+                                if data and data.get("_consumed") is not True:
+                                    action = data.get("action", "")
+                                    roll_num = data.get("roll_num", roll_num)
 
-                                diameter = data.get("diameter", 570)
-                                mill_speed = data.get("mill_speed", 0)
-                                eg_setpoint = data.get("eg_setpoint", 0)
-                                width = data.get("width", 0)
-                                length = data.get("length", 0)
-                            else:
-                                diameter = data.get("diameter", 570)
-                                mill_speed = data.get("mill_speed", 0)
-                                eg_setpoint = data.get("eg_setpoint", 0)
-                                width = data.get("width", 0)
-                                length = data.get("length", 0)
-
-                            if action == "stop" and roll_num == current_roll_num:
-                                counter = 0
-                                logger.info("Received stop signal, draining save queue before exit")
-                                drain_savers(logger)
-
-                                elapsed = max(1e-6, time.time() - loop_start)
-                                with _stats_lock:
-                                    saved_n = _saved - saved_at_start
-                                    dropped_n = _dropped - dropped_at_start
-                                logger.info(
-                                    f"Roll {current_roll_num} finished: {saved_n} frames in "
-                                    f"{elapsed:.1f}s = {saved_n / elapsed:.1f} fps, dropped={dropped_n}"
+                                roll["num"] = roll_num
+                                roll["meta"] = (
+                                    f"{data.get('diameter', 570)}_{data.get('mill_speed', 0)}"
+                                    f"_{data.get('eg_setpoint', 0)}_{data.get('width', 0)}"
+                                    f"_{data.get('length', 0)}"
                                 )
-                                print(f"Roll {current_roll_num}: {saved_n / elapsed:.1f} fps, dropped={dropped_n}")
 
-                                logger.info("Ending acquisition loop")
-                                break
+                                if action == "stop" and roll_num == current_roll_num:
+                                    logger.info("Received stop signal, draining save queue before exit")
+                                    grab_stop.set()
+                                    for t in grabbers:
+                                        t.join(timeout=10)
+                                    drain_savers(logger)
 
-                            for cam_serial, config in CAMERA_CONFIGS.items():
-                                cam = cam_objects[cam_serial]
+                                    elapsed = max(1e-6, time.time() - loop_start)
+                                    with _stats_lock:
+                                        saved_n = _saved - saved_at_start
+                                        dropped_n = _dropped - dropped_at_start
+                                    logger.info(
+                                        f"Roll {current_roll_num} finished: {saved_n} frames in "
+                                        f"{elapsed:.1f}s = {saved_n / elapsed:.1f} fps, dropped={dropped_n}"
+                                    )
+                                    print(f"Roll {current_roll_num}: {saved_n / elapsed:.1f} fps, dropped={dropped_n}")
 
-                                # FAST PATH: grab + memcpy only (~1 ms).
-                                arr, pf, err = flir.capture_raw(cam)
-                                if err:
-                                    if retries[cam_serial] < MAX_RETRIES:
-                                        retries[cam_serial] += 1
-                                        print(f"{err}")
-                                        logger.error(f"Capture error for camera {cam_serial}: {err}")
-                                        continue
-                                    else:
-                                        flir.end_acquisition(cam_serial)
-                                        logger.critical(
-                                            f"Max retries reached for camera {cam_serial}. Restarting full service...")
+                                    logger.info("Ending acquisition loop")
+                                    break
 
-                                        # Stop all cameras cleanly before restart
-                                        for cs in list(cam_objects.keys()):
-                                            try: flir.end_acquisition(cs)
-                                            except Exception: pass
-                                            try: flir.deinitialize(cs)
-                                            except Exception: pass
+                                if not grabbers:
+                                    for cs in CAMERA_CONFIGS:
+                                        t = threading.Thread(
+                                            target=grab_loop,
+                                            args=(flir, cam_objects[cs], cs, save_paths[cs],
+                                                  roll, grab_stop, grab_failed, logger),
+                                            name=f"grab-{cs}", daemon=True,
+                                        )
+                                        t.start()
+                                        grabbers.append(t)
 
-                                        # Raise exception so main() restarts
-                                        raise RuntimeError("Force restart due to max retries")
+                                if grab_failed:
+                                    logger.critical(
+                                        f"Max retries reached for camera(s) {sorted(grab_failed)}. "
+                                        f"Restarting full service...")
+                                    # no thread may touch a camera while it is torn down
+                                    grab_stop.set()
+                                    for t in grabbers:
+                                        t.join(timeout=10)
+                                    for cs in list(cam_objects.keys()):
+                                        try: flir.end_acquisition(cs)
+                                        except Exception: pass
+                                        try: flir.deinitialize(cs)
+                                        except Exception: pass
 
-                                ts = datetime.now()
-                                fname = (
-                                    f"{roll_num}__{diameter}_{mill_speed}_{eg_setpoint}"
-                                    f"_{width}_{length}__{counter}__{ts:%Y%m%d_%H%M%S_%f}.jpg"
-                                )
-                                enqueue_save(os.path.join(save_paths[cam_serial], fname), arr, pf, logger)
-                                retries[cam_serial] = 0
+                                    # Raise exception so main() restarts
+                                    raise RuntimeError("Force restart due to max retries")
+
+                                time.sleep(0.005)
+                        finally:
+                            grab_stop.set()
+                            for t in grabbers:
+                                t.join(timeout=10)
 
                 else:
                     # -------------------------------------------------------
@@ -407,6 +477,8 @@ def process_capture(flir, mq_obj, logger):
                         comp_path = os.path.join(save_path, fname)
                         cam = cam_objects[cam_serial]
 
+                        # preview the CURRENT frame, not the oldest buffered one
+                        flir.flush_stream(cam)
                         img, err = flir.capture(cam)
                         if err:
                             # BUGFIX: was `if  [cam_serial] < MAX_RETRIES:`
@@ -433,7 +505,10 @@ def process_capture(flir, mq_obj, logger):
                         cv2.imwrite(comp_path, img)
                         retries[cam_serial] = 0
                         print(f"Waiting for the trigger       - {datetime.now()}")
-                        time.sleep(2)
+
+                    # once per round (was once per camera: 3 cameras would have
+                    # reacted up to 6 s late to a START)
+                    time.sleep(2)
 
             except Exception as e:
                 print(f"process_capture() Exception: {e}")
@@ -448,6 +523,8 @@ def main():
     mq_obj = MQTT("DATA_CAPTURE")
     mq_obj.subscribe("taloja/capture")
     logger.info("Starting main capture manager")
+    if FRAME_NOTICE:
+        threading.Thread(target=notice_loop, args=(mq_obj, logger), name="notice", daemon=True).start()
 
     while True:
 

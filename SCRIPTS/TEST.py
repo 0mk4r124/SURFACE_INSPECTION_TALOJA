@@ -678,9 +678,9 @@ def read_code_values():
     v["DEMOSAIC"], src["DEMOSAIC"] = dm, f"FLIR.py:{flir.function('convert_array').lineno} convert_array()"
 
     # the decode worker must still be imread + preprocess (what this bench reproduces)
-    load_src = ast.unparse(sl.function("_load", cls="Processor"))
+    load_src = ast.unparse(sl.function("_load", cls="Pipeline"))
     if "cv2.imread(path)" not in load_src or "self.engine.preprocess(img)" not in load_src:
-        fail("SINGLE_LIVE_LOGIC.Processor._load no longer does cv2.imread + engine.preprocess - update this bench")
+        fail("SINGLE_LIVE_LOGIC.Pipeline._load no longer does cv2.imread + engine.preprocess - update this bench")
     save_src = ast.unparse(lg.function("save_small_compressed"))
     if "INTER_AREA" not in save_src or "IMWRITE_JPEG_QUALITY" not in save_src:
         fail("LOGIC.save_small_compressed changed - update this bench")
