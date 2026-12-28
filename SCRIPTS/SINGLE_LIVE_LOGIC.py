@@ -89,6 +89,7 @@ torch.set_num_threads(int(os.environ.get("TORCH_CPU_THREADS", "4")))
 from detectron2.config import get_cfg
 from detectron2.modeling import build_model
 from detectron2.checkpoint import DetectionCheckpointer
+from detectron2.modeling.postprocessing import detector_postprocess
 import detectron2.data.transforms as T
 
 import LOGIC as L                       # library: rules, JSON, DB, live.json
@@ -110,6 +111,12 @@ GPU_ID           = int(os.environ.get("SINGLE_GPU_ID", "0"))
 GPU_IDS          = [int(g) for g in os.environ.get("SINGLE_GPU_IDS", "").split(",") if g.strip()]
 INFER_FP16       = os.environ.get("INFER_FP16", "1") == "1"   # same default as before
 BATCH_SIZE       = int(os.environ.get("SINGLE_BATCH", "8"))       # frames per GPU call
+# Faster inference, OFF by default. Check both with FAST_MODEL_TEST.py first.
+#   SINGLE_WS_MASKS_ONLY=1   compute masks only for the classes that use them
+#                            (WS_SHAPE_CLASSES); boxes and scores are unaffected
+#   SINGLE_CANDIDATE_BOXES=N candidate boxes per image (0 = model default, 1000)
+WS_MASKS_ONLY    = os.environ.get("SINGLE_WS_MASKS_ONLY", "0") == "1"
+CANDIDATE_BOXES  = int(os.environ.get("SINGLE_CANDIDATE_BOXES", "0"))
 DECODE_WORKERS   = int(os.environ.get("SINGLE_DECODE_WORKERS", "8"))
 POST_WORKERS     = int(os.environ.get("SINGLE_POST_WORKERS", "4"))
 TRASH_WORKERS    = int(os.environ.get("SINGLE_TRASH_WORKERS", "6"))
@@ -208,6 +215,12 @@ class BatchedMaskRCNN:
         self.model.eval()
         DetectionCheckpointer(self.model).load(cfg.MODEL.WEIGHTS)
 
+        self.ws_masks_only = WS_MASKS_ONLY and WS_MASK_PASSTHROUGH
+        self.mask_classes = [i for i, c in enumerate(self.class_array)
+                             if str(c).upper() in WS_SHAPE_CLASSES]
+        if CANDIDATE_BOXES > 0:
+            self.model.proposal_generator.post_nms_topk[False] = CANDIDATE_BOXES   # False = inference
+
         self.min_size = cfg.INPUT.MIN_SIZE_TEST
         self.max_size = cfg.INPUT.MAX_SIZE_TEST
         self.flip_rgb = cfg.INPUT.FORMAT == "RGB"
@@ -229,6 +242,27 @@ class BatchedMaskRCNN:
         t = t.permute(2, 0, 1).float()
         return {"image": t, "height": h, "width": w}
 
+    def _run_masks_for_shape_classes(self, inputs):
+        """GeneralizedRCNN.inference, but the mask head and the full-size mask
+        only run for detections whose mask is used. Result per image:
+        all detections (no masks), and those of the shape classes with masks."""
+        m = self.model
+        images = m.preprocess_image(inputs)
+        features = m.backbone(images.tensor)
+        proposals, _ = m.proposal_generator(images, features, None)
+        found = m.roi_heads._forward_box(features, proposals)
+        shaped = []
+        for inst in found:
+            use = torch.zeros_like(inst.pred_classes, dtype=torch.bool)
+            for c in self.mask_classes:
+                use |= inst.pred_classes == c
+            shaped.append(inst[use])
+        if any(len(x) for x in shaped):
+            shaped = m.roi_heads._forward_mask(features, shaped)
+        return [{"instances": detector_postprocess(a, d["height"], d["width"]),
+                 "shaped": detector_postprocess(b, d["height"], d["width"])}
+                for a, b, d in zip(found, shaped, inputs)]
+
     @torch.inference_mode()
     def infer(self, imgs, resized=None):
         """imgs: list of HxWx3 uint8 BGR (full size). resized: matching
@@ -239,7 +273,7 @@ class BatchedMaskRCNN:
             resized = [self.preprocess(im) for im in imgs]
         inputs = [self._to_input(im, rs) for im, rs in zip(imgs, resized)]
         with torch.autocast("cuda", dtype=torch.float16, enabled=self.use_amp):
-            outs = self.model(inputs)
+            outs = self._run_masks_for_shape_classes(inputs) if self.ws_masks_only else self.model(inputs)
 
         raws = []
         for out, im in zip(outs, imgs):
@@ -251,17 +285,19 @@ class BatchedMaskRCNN:
             names = self.class_array[classes] if n else self.class_array[:0]
 
             crops = [None] * n
-            if WS_MASK_PASSTHROUGH and n and inst.has("pred_masks"):
+            masked = out.get("shaped", inst)
+            if WS_MASK_PASSTHROUGH and n and masked.has("pred_masks"):
                 H, W = im.shape[:2]
-                for i in range(n):
-                    if str(names[i]).upper() not in WS_SHAPE_CLASSES:
-                        continue
+                shape_rows = [i for i in range(n) if str(names[i]).upper() in WS_SHAPE_CLASSES]
+                for k, i in enumerate(shape_rows):
+                    if masked is inst:
+                        k = i               # masks of all detections, not only the shape classes
                     # same int() truncation as INFERENCE.run_inference
                     x1 = max(0, int(boxes[i, 0])); x2 = min(W - 1, int(boxes[i, 2]))
                     y1 = max(0, int(boxes[i, 1])); y2 = min(H - 1, int(boxes[i, 3]))
                     if x2 <= x1 or y2 <= y1:
                         continue
-                    sub = inst.pred_masks[i, y1:y2 + 1, x1:x2 + 1]
+                    sub = masked.pred_masks[k, y1:y2 + 1, x1:x2 + 1]
                     crops[i] = (x1, y1, sub.to("cpu").numpy().astype(np.uint8))
             raws.append((boxes, scores, names, crops))
         del outs, inputs

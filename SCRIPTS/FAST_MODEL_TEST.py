@@ -6,14 +6,21 @@ Standalone test (not a service). Uses the production model, weights and defect
 rules. Writes only to its own output folder: no DB, no MQTT, no RESULT /
 TRASH / live.json, nothing deleted.
 
-What it does, all on the same frames:
+What it does:
   1. stage times: where one GPU call spends its time today
-  2. the current model                              = "current"
-  3. fewer candidate boxes per image (no install)   = "boxes300"
-  4. TensorRT for the heavy network parts           = "tensorrt"
-  5. both together                                  = "tensorrt+boxes300"
-For each: images/s and defects that are the same / missing / extra compared
-with "current". Without TensorRT installed, 4 and 5 are skipped.
+  2. speed of each variant, back to back on frames already in memory
+  3. defects of each variant on the same frames, compared with "current"
+
+Variants:
+  current     the model as it runs today
+  ws-masks    masks only for white spots, the only class whose mask is used
+              (live switch: SINGLE_WS_MASKS_ONLY=1)
+  boxes300    300 candidate boxes per image instead of 1000
+              (live switch: SINGLE_CANDIDATE_BOXES=300)
+  light       both of the above
+  tensorrt    the heavy network parts in TensorRT (test only, no live switch yet)
+  tensorrt+light
+Without TensorRT installed, the last two are skipped.
 
 TensorRT runs the backbone, the region-proposal head and the box head. All
 box selection, masks and rules stay the original Detectron2 / LOGIC code.
@@ -36,6 +43,7 @@ import argparse
 import csv
 import inspect
 import os
+import subprocess
 import sys
 import time
 
@@ -259,6 +267,20 @@ def stage_times(engine, batches):
     return {k: 1000 * v / n for k, v in acc.items()}, 1000 * total / n
 
 
+def gpu_state():
+    """Clock, load and OTHER programs using the GPU: they make the speeds too low."""
+    def ask(q):
+        out = subprocess.run(["nvidia-smi", *q, "--format=csv,noheader"], capture_output=True, text=True, timeout=10)
+        return [x.strip() for x in out.stdout.splitlines() if x.strip()]
+    try:
+        state = "; ".join(ask([f"--id={S.GPU_ID}", "--query-gpu=pstate,clocks.sm,clocks.max.sm,power.draw,temperature.gpu"]))
+        others = [x for x in ask([f"--id={S.GPU_ID}", "--query-compute-apps=pid,name,used_memory"])
+                  if not x.startswith(f"{os.getpid()},")]
+        return f"{state} | " + ("ALSO RUNNING: " + "; ".join(others) if others else "no other compute program")
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"unknown ({e})"
+
+
 def input_shape(engine, imgs, rs):
     """(C, H, W) the backbone really gets, after padding."""
     got = []
@@ -277,6 +299,7 @@ def main():
     ap.add_argument("--skip", type=int, default=400,
                     help="leave out the first frames (older CAPTURE saved ~300 frames from before START)")
     ap.add_argument("--boxes", type=int, default=300, help="candidate boxes per image for the 'boxes' variant")
+    ap.add_argument("--secs", type=float, default=6, help="seconds per speed measurement")
     ap.add_argument("--iou", type=float, default=0.5, help="overlap that counts as the same defect")
     ap.add_argument("--out", help="output folder (default DEBUGS/TEMP_IMG/FAST_MODEL)")
     args = ap.parse_args()
@@ -294,6 +317,7 @@ def main():
     engine = S.BatchedMaskRCNN()
     rpn = engine.model.proposal_generator
     topk = rpn.post_nms_topk[False]               # False = inference
+    engine.ws_masks_only = False
     B = S.BATCH_SIZE
 
     def load(names):
@@ -329,12 +353,18 @@ def main():
         except Exception as e:
             print(f"  TensorRT could not be prepared, testing without it: {e}")
 
-    fewer = f"boxes{args.boxes}"
-    variants = [("current", False, topk), (fewer, False, args.boxes)]
+    # name -> (TensorRT, masks only for shape classes, candidate boxes)
+    variants = {"current": (False, False, topk),
+                "ws-masks": (False, True, topk),
+                f"boxes{args.boxes}": (False, False, args.boxes),
+                "light": (False, True, args.boxes)}
     if fast is not None:
-        variants += [("tensorrt", True, topk), (f"tensorrt+{fewer}", True, args.boxes)]
+        variants["tensorrt"] = (True, False, topk)
+        variants["tensorrt+light"] = (True, True, args.boxes)
 
-    def run(use_trt, boxes, imgs, rs):
+    def run(name, imgs, rs):
+        use_trt, ws_only, boxes = variants[name]
+        engine.ws_masks_only = ws_only
         rpn.post_nms_topk[False] = boxes
         try:
             if use_trt:
@@ -342,29 +372,42 @@ def main():
                     return engine.infer(imgs, rs)
             return engine.infer(imgs, rs)
         finally:
+            engine.ws_masks_only = False
             rpn.post_nms_topk[False] = topk
 
-    for _, use_trt, boxes in variants:            # warm-up
-        for _ in range(3):
-            run(use_trt, boxes, w_imgs, w_rs)
+    # ---- 2. speed: no disk or CPU work in between, so the GPU stays at full clock ----
+    print(f"\nSPEED: {args.secs:.0f} s per variant, twice", flush=True)
+    pick = files[::max(1, len(files) // (8 * B))][:8 * B]
+    batches = [b[1:] for b in (load(pick[i:i + B]) for i in range(0, len(pick), B)) if b[1]]
+    speed = {v: [] for v in variants}
+    for order in (list(variants), list(variants)[::-1]):
+        for name in order:
+            t_warm = time.time()
+            while time.time() - t_warm < args.secs / 3:
+                run(name, *batches[0])
+            sync(engine)
+            n, t0 = 0, time.time()
+            while time.time() - t0 < args.secs:
+                for imgs, rs in batches:
+                    run(name, imgs, rs)
+                    n += len(imgs)
+            sync(engine)
+            speed[name].append(n / (time.time() - t0))
+            if name == "current":
+                print("  GPU now: " + gpu_state(), flush=True)
+    del batches
 
-    # ---- 2-5. variants on the same frames ----
-    secs = {v[0]: 0.0 for v in variants}
-    tot = {v[0]: {} for v in variants}            # variant -> class -> [same, missing, extra]
-    dscore = {v[0]: [] for v in variants}
-    rows, n_done, n_draw = [], 0, {v[0]: 0 for v in variants}
+    # ---- 3. defects on the same frames ----
+    tot = {v: {} for v in variants}               # variant -> class -> [same, missing, extra]
+    dscore = {v: [] for v in variants}
+    rows, n_done, n_draw = [], 0, {v: 0 for v in variants}
     for i in range(0, len(files), B):
         names, imgs, rs = load(files[i:i + B])
         if not imgs:
             continue
         ref = None
-        for name, use_trt, boxes in variants:
-            sync(engine)
-            t0 = time.time()
-            raws = run(use_trt, boxes, imgs, rs)
-            sync(engine)
-            secs[name] += time.time() - t0
-            found = [defects(r, im) for r, im in zip(raws, imgs)]
+        for name in variants:
+            found = [defects(r, im) for r, im in zip(run(name, imgs, rs), imgs)]
             if ref is None:
                 ref = found
             for f, im, a, b in zip(names, imgs, ref, found):
@@ -386,16 +429,17 @@ def main():
         w.writerow(["frame", "variant", "result", "class", "x1", "y1", "x2", "y2", "score_pct"])
         w.writerows(rows)
 
-    base = n_done / secs["current"]
+    fps = {v: sum(x) / len(x) for v, x in speed.items()}
     n_ref = sum(c[0] for c in tot["current"].values())
-    print(f"\n\nRESULT ({n_done} frames; defects compared with the current model, production rules)")
-    print(f"  {'variant':<22}{'images/s':>9}{'speed-up':>10}{'same':>8}{'missing':>9}{'extra':>7}{'score change':>14}")
-    for name, _, _ in variants:
-        fps = n_done / secs[name]
+    print(f"\n\nRESULT (defects: {n_done} frames compared with the current model, production rules)")
+    print(f"  {'variant':<16}{'images/s':>9}  {'(two runs)':<15}{'speed-up':>9}{'same':>8}{'missing':>9}{'extra':>7}{'score change':>14}")
+    for name in variants:
         same, missing, extra = (sum(c[k] for c in tot[name].values()) for k in range(3))
         ds = f"{sum(dscore[name]) / len(dscore[name]):.1f}" if dscore[name] else "-"
-        print(f"  {name:<22}{fps:>9.1f}{fps / base:>9.2f}x{same:>8}{missing:>9}{extra:>7}{ds:>14}")
-    for name, _, _ in variants[1:]:
+        runs = "(" + " / ".join(f"{x:.1f}" for x in speed[name]) + ")"
+        print(f"  {name:<16}{fps[name]:>9.1f}  {runs:<15}{fps[name] / fps['current']:>8.2f}x"
+              f"{same:>8}{missing:>9}{extra:>7}{ds:>14}")
+    for name in list(variants)[1:]:
         for cls, c in sorted(tot[name].items()):
             if c[1] or c[2]:
                 print(f"    {name}: {L.DEFECT_CONFIG[cls]['name']} same {c[0]}, missing {c[1]}, extra {c[2]}")
