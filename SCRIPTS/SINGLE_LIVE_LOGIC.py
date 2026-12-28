@@ -14,14 +14,20 @@ frame (0.12 fps per model). This service does the opposite:
     DefaultPredictor, so the model sees bit-identical input
   - only box/score/class + white-spot mask crops come back to the CPU
     (was: every full-resolution mask, ~100 MB per frame)
-  - each JPEG decoded ONCE (trash copy is made from the same decoded frame)
+  - each JPEG decoded ONCE (trash copy is a hard link to the capture file)
+  - live frames arrive as FILE NAMES from CAPTURE (MQTT taloja/frames) and are
+    fed continuously; the folder scan stays as a safety net for lost messages
+  - more than one GPU: SINGLE_GPU_IDS=0,1 starts one worker process per entry
+    (repeat an id, e.g. 0,0, for two workers on one GPU). Each frame goes to
+    the least busy worker, so unequal GPUs share the load by speed. Rules,
+    JSON, DB and dashboard output stay in this one service.
   - small, fixed thread pools; cv2 / torch / BLAS CPU threads capped
 
 Scheduling (single GPU queue):
   1. LIVE coil first, always (MQTT start/stop, same topics as before)
   2. when the live coil is caught up, or no coil is running, the backlog
      (orphan cycle folders in RAW_IMG) is processed in small slices
-     (BACKLOG_SLICE frames), so a live coil never waits more than ~2 s
+     (BACKLOG_SLICE frames), so a live coil never waits longer than one slice
   3. a new START while the previous coil is still draining: the old coil
      moves to the backlog with its progress kept; the new coil becomes live
 
@@ -56,8 +62,12 @@ os.environ.setdefault("DEBUG_PARALLEL", "0")
 import sys
 import json
 import time
+import ctypes
 import shutil
+import signal
 import argparse
+import itertools
+import multiprocessing
 import threading
 import traceback
 
@@ -96,6 +106,8 @@ logger = initializeLogger("SINGLE_LIVE_LOGIC", LOGS_PATH=L.LOGS_PATH)
 # =========================================================================
 MODEL_TAG        = os.environ.get("SINGLE_MODEL_TAG", "taloja1")
 GPU_ID           = int(os.environ.get("SINGLE_GPU_ID", "0"))
+# one inference worker process per entry; empty = infer in this process on GPU_ID
+GPU_IDS          = [int(g) for g in os.environ.get("SINGLE_GPU_IDS", "").split(",") if g.strip()]
 INFER_FP16       = os.environ.get("INFER_FP16", "1") == "1"   # same default as before
 BATCH_SIZE       = int(os.environ.get("SINGLE_BATCH", "8"))       # frames per GPU call
 DECODE_WORKERS   = int(os.environ.get("SINGLE_DECODE_WORKERS", "8"))
@@ -108,9 +120,13 @@ TRASH_QUEUE_MAX  = int(os.environ.get("SINGLE_TRASH_QUEUE", "64"))   # x ~15 MB 
 # Set TRASH_HARDLINK=0 to restore the re-encode. Falls back automatically if
 # RAW_IMG and TRASH are on different filesystems.
 TRASH_HARDLINK   = os.environ.get("TRASH_HARDLINK", "1") == "1"
-LIVE_SLICE_MAX   = int(os.environ.get("SINGLE_LIVE_SLICE", "256"))   # live frames per pass
 BACKLOG_SLICE    = int(os.environ.get("SINGLE_BACKLOG_SLICE", "64")) # backlog frames per pass
 FILE_SETTLE_SECS = float(os.environ.get("SINGLE_FILE_SETTLE", "1.0"))  # skip files younger than this (mid-write)
+# folder rescan of the live coil: safety net when CAPTURE announces its frames,
+# the only source of frames when it does not (older CAPTURE.py)
+RESCAN_SECS      = float(os.environ.get("SINGLE_RESCAN", "2.0"))
+SCAN_SECS        = 0.3
+NOTICE_TOPIC     = "taloja/frames"
 STOP_GRACE_SECS  = float(os.environ.get("SINGLE_STOP_GRACE", "2.0"))   # after STOP, wait for last files
 ORPHAN_IDLE_SECS = float(os.environ.get("ORPHAN_IDLE_SECS", "30"))
 ORPHAN_SCAN_SECS = float(os.environ.get("ORPHAN_SCAN_INTERVAL", "15"))
@@ -128,6 +144,7 @@ LIVE_IMG_HOLD_DEFECT = float(os.environ.get("LIVE_IMG_HOLD_DEFECT", "2.0"))
 LIVE_IMG_SCALE       = float(os.environ.get("LIVE_IMG_SCALE", "1"))   # 2448x2048 -> 1224x1024
 LIVE_IMG_QUALITY     = int(os.environ.get("LIVE_IMG_QUALITY", "100"))
 LOOP_SLEEP       = 0.3
+LIVE_SLEEP       = 0.02       # idle wait while a coil is live
 
 # Model files - MUST match LOGIC._build_model
 MODEL_CONFIG = os.path.join(L.MODEL_DIR, "configs/COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml")
@@ -295,6 +312,13 @@ def frame_key(name):
         return (10 ** 12, name)
 
 
+def frame_rank(name, default):
+    """Frame number within the coil = CAPTURE's counter. Taken from the name so
+    it does not depend on the order in which files are saved or found."""
+    k = frame_key(name)[0]
+    return k if k < 10 ** 12 else default
+
+
 def frame_meta(name):
     """(diameter, eg_setpoint, distance) from the CAPTURE file name."""
     try:
@@ -337,6 +361,8 @@ class Job:
         self.next_rank = {}                 # cam -> next rank
         self.pending = deque()              # (cam, cam_path, rank, name)
         self.unsettled = 0                  # files still too new to read
+        self.announced = False              # CAPTURE sends file names for this coil
+        self.last_scan = 0.0
         self.stopped = False
         self.stop_time = 0.0
         self.t_start = time.time()
@@ -347,11 +373,29 @@ class Job:
         self.last_img = 0.0                 # last live dashboard image
         self.last_defect_img = 0.0          # last live image that had defects
 
+    def announce(self, cam, names):
+        """Queue frames CAPTURE says are completely written."""
+        self.announced = True
+        self.last_new = time.time()
+        cam_path = os.path.join(self.base_path, cam)
+        seen = self.seen.setdefault(cam, set())
+        for name in names:
+            if name in seen:
+                continue
+            seen.add(name)
+            rank = frame_rank(name, self.next_rank.get(cam, 1))
+            self.next_rank[cam] = max(self.next_rank.get(cam, 1), rank + 1)
+            self.pending.append((cam, cam_path, rank, name))
+
+    def scan_due(self):
+        every = RESCAN_SECS if self.announced and not self.stopped else SCAN_SECS
+        return time.time() - self.last_scan >= every
+
     def discover(self, settle=FILE_SETTLE_SECS):
-        """Queue new frames in capture order. Files younger than `settle`
-        may still be mid-write (CAPTURE writes in place) and are left for
-        the next pass; nothing after the first unsettled frame is queued, so
-        ranks always follow capture order."""
+        """Queue new frames found in the folder, in capture order. Files
+        younger than `settle` may still be mid-write (older CAPTURE.py writes
+        in place) and are left for the next pass."""
+        self.last_scan = time.time()
         self.unsettled = 0
         if not os.path.isdir(self.base_path):
             return 0
@@ -363,7 +407,8 @@ class Job:
                 continue
             seen = self.seen.setdefault(cam, set())
             try:
-                new = [n for n in os.listdir(cam_path) if n not in seen]
+                new = [n for n in os.listdir(cam_path)
+                       if n not in seen and not n.endswith(".tmp")]
             except OSError:
                 continue
             if not new:
@@ -380,10 +425,11 @@ class Job:
                     except OSError:
                         continue
                 seen.add(name)
+                rank = frame_rank(name, rank)
                 self.pending.append((cam, cam_path, rank, name))
                 rank += 1
                 added += 1
-            self.next_rank[cam] = rank
+            self.next_rank[cam] = max(self.next_rank.get(cam, 1), rank)
         return added
 
     def take(self, n):
@@ -394,25 +440,21 @@ class Job:
 
 
 # =========================================================================
-# Processor: decode -> GPU batch -> post -> trash save
+# Pipeline: decode -> GPU batch -> defect rules -> trash copy
 # =========================================================================
-class Processor:
+class Pipeline:
+    """Everything that is done per frame and needs no shared state. Runs in
+    the service process, or once in each GPU worker process."""
 
-    def __init__(self, engine, mq_obj):
+    def __init__(self, engine):
         self.engine = engine
-        self.mq = mq_obj
         self.decode_pool = ThreadPoolExecutor(DECODE_WORKERS, thread_name_prefix="decode")
         self.post_pool = ThreadPoolExecutor(POST_WORKERS, thread_name_prefix="post")
         self.trash_q = Queue(maxsize=TRASH_QUEUE_MAX)
         for i in range(TRASH_WORKERS):
             threading.Thread(target=self._trash_worker, name=f"trash-{i}", daemon=True).start()
-        # perf counters (status line)
-        self.stat_lock = Lock()
-        self.win_frames = 0
-        self.win_gpu = 0.0
-        self.win_start = time.time()
 
-    # ---- trash copies (from the already-decoded frame, no second decode) ----
+    # ---- trash copies (hard link; re-encode is the fallback) ----
     def _trash_worker(self):
         while True:
             img, path = self.trash_q.get()
@@ -455,31 +497,255 @@ class Processor:
             if waited > 1.0:
                 logger.warning(f"trash save queue full - waited {waited:.1f}s (disk slow?)")
 
-    # ---- per-frame post-processing (CPU, parallel) ----
-    def _post(self, job, item, img, raw):
+    # ---- per-frame rules + trash copy (CPU, parallel) ----
+    def _analyse(self, uid, item, img, raw, gpu_secs, done):
+        """Calls done(result, img); result is None if the frame failed."""
+        cam, cam_path, _rank, name = item
+        res = None
+        try:
+            boxes, counts = L.process_labels(build_labels(raw), img.shape, img=img)
+            save_path = os.path.join(L.TRASH_PATH, uid, cam, name)
+            if not self._link_trash(os.path.join(cam_path, name), save_path):
+                self._queue_trash(img, save_path)
+            res = {"boxes": dict(boxes), "counts": counts, "shape": img.shape,
+                   "img": save_path, "gpu": gpu_secs}
+        except Exception:
+            logger.error(f"post-processing failed {uid}/{name}: {traceback.format_exc()}")
+        done(res, img)
+
+    # ---- decode worker: read JPEG + DefaultPredictor preprocessing ----
+    def _load(self, path):
+        img = cv2.imread(path)
+        if img is None:
+            return None, None
+        return img, self.engine.preprocess(img)
+
+    # ---- GPU with fallback ----
+    def _infer(self, imgs, resized):
+        try:
+            return self.engine.infer(imgs, resized)
+        except Exception:
+            logger.error(f"batch inference failed ({len(imgs)} frames), retrying one by one: "
+                         f"{traceback.format_exc()}")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            out = []
+            for im, rs in zip(imgs, resized):
+                try:
+                    out.append(self.engine.infer([im], [rs])[0])
+                except Exception:
+                    logger.error(f"single-frame inference failed: {traceback.format_exc()}")
+                    out.append(None)
+            return out
+
+    def run(self, next_task):
+        """Process tasks until next_task() has none left. A task is
+        (uid, item, done). next_task() is asked again whenever there is room,
+        so frames that arrive meanwhile join the running stream."""
+        inflight = deque()
+        post_futs = deque()
+        while True:
+            while len(inflight) < BATCH_SIZE * 3:
+                task = next_task()
+                if task is None:
+                    break
+                path = os.path.join(task[1][1], task[1][3])
+                inflight.append((task, self.decode_pool.submit(self._load, path)))
+            if not inflight:
+                break
+
+            batch = []
+            while inflight and len(batch) < BATCH_SIZE:
+                task, fut = inflight.popleft()
+                try:
+                    img, rs = fut.result()
+                except Exception:
+                    img, rs = None, None
+                if img is None:
+                    logger.warning(f"unreadable frame skipped: {os.path.join(task[1][1], task[1][3])}")
+                    task[2](None, None)
+                    continue
+                batch.append((task, img, rs))
+            if not batch:
+                continue
+
+            t0 = time.time()
+            raws = self._infer([b[1] for b in batch], [b[2] for b in batch])
+            gpu_secs = (time.time() - t0) / len(batch)
+
+            for ((uid, item, done), img, _rs), raw in zip(batch, raws):
+                if raw is None:
+                    done(None, None)
+                    continue
+                post_futs.append(self.post_pool.submit(
+                    self._analyse, uid, item, img, raw, gpu_secs, done))
+            while len(post_futs) > BATCH_SIZE * 4:          # bound RAM
+                post_futs.popleft().result()
+
+        while post_futs:
+            post_futs.popleft().result()
+
+
+# =========================================================================
+# GPU worker processes (only when SINGLE_GPU_IDS is set)
+# =========================================================================
+def _gpu_worker_main(conn, idx, gpu_id):
+    """Child process: receives (task_id, uid, item), sends back (task_id, result).
+    Images never cross the process boundary, only file names and results."""
+    ctypes.CDLL(None).prctl(1, signal.SIGKILL)       # die with the service (PR_SET_PDEATHSIG)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # own log file: two processes must not rotate the same one
+    child_log = initializeLogger(f"SINGLE_LIVE_LOGIC_W{idx}", LOGS_PATH=L.LOGS_PATH)
+    for lg in (logger, L.logger):
+        lg.handlers[:] = child_log.handlers
+
+    engine = BatchedMaskRCNN(device=f"cuda:{gpu_id}" if torch.cuda.is_available() else "cpu")
+    pipe = Pipeline(engine)
+    send_lock = Lock()
+
+    def send(msg):
+        with send_lock:
+            conn.send(msg)
+
+    def make_task(msg):
+        task_id, uid, item = msg
+        return uid, item, lambda res, _img: send((task_id, res))
+
+    send(("ready", None))
+    while True:
+        first = [conn.recv()]                         # EOFError ends the process
+
+        def next_task():
+            if first:
+                return make_task(first.pop())
+            return make_task(conn.recv()) if conn.poll() else None
+
+        pipe.run(next_task)
+
+
+class GpuWorker:
+    """Parent-side handle: starts the process, restarts it if it dies and gives
+    its unfinished frames back to be processed again."""
+
+    def __init__(self, idx, gpu_id, on_result, on_lost):
+        self.idx, self.gpu_id = idx, gpu_id
+        self.on_result, self.on_lost = on_result, on_lost
+        self.lock = Lock()
+        self.tasks = {}               # task_id -> (uid, item) not answered yet
+        self.conn = None
+        self.ready = False
+        # this thread must outlive the process it starts (PR_SET_PDEATHSIG)
+        threading.Thread(target=self._loop, name=f"gpu-worker-{idx}", daemon=True).start()
+
+    def _loop(self):
+        ctx = multiprocessing.get_context("spawn")
+        while True:
+            proc = None
+            try:
+                conn, child_conn = ctx.Pipe()
+                proc = ctx.Process(target=_gpu_worker_main, args=(child_conn, self.idx, self.gpu_id),
+                                   name=f"logic-gpu{self.gpu_id}-{self.idx}", daemon=True)
+                proc.start()
+                child_conn.close()
+                while True:
+                    task_id, res = conn.recv()
+                    if task_id == "ready":
+                        with self.lock:
+                            self.conn, self.ready = conn, True
+                        logger.info(f"GPU worker {self.idx} ready (cuda:{self.gpu_id})")
+                        print(f"GPU worker {self.idx} ready (cuda:{self.gpu_id})", flush=True)
+                        continue
+                    with self.lock:
+                        self.tasks.pop(task_id, None)
+                    self.on_result(task_id, res)
+            except (EOFError, OSError):
+                pass
+            except Exception:
+                logger.error(f"GPU worker {self.idx}: {traceback.format_exc()}")
+            with self.lock:
+                self.conn, self.ready = None, False
+                lost, self.tasks = list(self.tasks), {}
+            if proc is not None:
+                if proc.is_alive():
+                    proc.kill()
+                proc.join(timeout=10)
+            logger.error(f"GPU worker {self.idx} (cuda:{self.gpu_id}) stopped, "
+                         f"{len(lost)} frame(s) handed back, restarting in 5 s")
+            print(f"GPU worker {self.idx} (cuda:{self.gpu_id}) stopped - restarting in 5 s", flush=True)
+            self.on_lost(lost)
+            time.sleep(5)
+
+    def load(self):
+        with self.lock:
+            return len(self.tasks) if self.ready else None
+
+    def submit(self, task_id, uid, item):
+        with self.lock:
+            if not self.ready:
+                return False
+            self.tasks[task_id] = (uid, item)
+            try:
+                self.conn.send((task_id, uid, item))
+            except OSError:
+                self.tasks.pop(task_id, None)
+                return False
+        return True
+
+
+# =========================================================================
+# Processor: feeds frames to the pipeline(s), keeps the per-coil results
+# =========================================================================
+class Processor:
+
+    MAX_TRIES = 3          # a frame that was in a dying worker this often is skipped
+
+    def __init__(self, engine, mq_obj):
+        """engine=None: use the GPU worker processes (SINGLE_GPU_IDS)."""
+        self.mq = mq_obj
+        # perf counters (status line)
+        self.stat_lock = Lock()
+        self.win_frames = 0
+        self.win_gpu = 0.0
+        self.win_start = time.time()
+
+        self.pipe = None
+        self.workers = []
+        self.cond = threading.Condition()
+        self.open = {}                # task_id -> [job, item, tries]
+        self.retry = deque()          # task_ids handed back by a dead worker
+        self.ids = itertools.count(1)
+        self.img_pool = ThreadPoolExecutor(1, thread_name_prefix="live-img")
+        if engine is not None:
+            self.pipe = Pipeline(engine)
+        else:
+            self.workers = [GpuWorker(i, g, self._on_result, self._on_lost)
+                            for i, g in enumerate(GPU_IDS)]
+
+    def trash_backlog(self):
+        return self.pipe.trash_q.qsize() if self.pipe else 0
+
+    # ---- book one finished frame into its coil ----
+    def _commit(self, job, item, res, img=None):
+        if res is None:
+            return
         cam, cam_path, rank, name = item
         try:
             diameter, eg_setpoint, distance = frame_meta(name)
-            labels = build_labels(raw)
-            boxes, counts = L.process_labels(labels, img.shape, img=img)
+            boxes, counts, shape = res["boxes"], res["counts"], res["shape"]
             total = sum(counts.values())
             severity = L.calculate_severity(total)
 
-            scaled = L.scale_defect_boxes(boxes, img.shape, L.SAVE_SCALE)
+            scaled = L.scale_defect_boxes(boxes, shape, L.SAVE_SCALE)
             if L.SAVE_SCALE and L.SAVE_SCALE != 1.0:
-                comp_h = int(round(img.shape[0] * L.SAVE_SCALE))
-                comp_w = int(round(img.shape[1] * L.SAVE_SCALE))
+                comp_h = int(round(shape[0] * L.SAVE_SCALE))
+                comp_w = int(round(shape[1] * L.SAVE_SCALE))
             else:
-                comp_h, comp_w = img.shape[0], img.shape[1]
-
-            save_path = os.path.join(L.TRASH_PATH, job.uid, cam, name)
-            if not self._link_trash(os.path.join(cam_path, name), save_path):
-                self._queue_trash(img, save_path)
+                comp_h, comp_w = shape[0], shape[1]
 
             defect_json = {
                 "r": rank, "d": diameter, "e": eg_setpoint, "l": distance,
                 "s": severity, **scaled, "t": counts,
-                "img": save_path, "raw_img": save_path,
+                "img": res["img"], "raw_img": res["img"],
                 "compressed_width": comp_w, "compressed_height": comp_h,
                 "scale": L.SAVE_SCALE,
             }
@@ -520,9 +786,22 @@ class Processor:
                 self.mq.publish("ui/logic", publish)
 
             if write_debug:
-                self._write_live_image(cam, img, boxes, counts, severity, distance)
+                if img is not None:
+                    self._write_live_image(cam, img, boxes, counts, severity, distance)
+                else:                              # frame was decoded in a worker process
+                    self.img_pool.submit(self._live_image_from_file, os.path.join(cam_path, name),
+                                         cam, boxes, counts, severity, distance)
+
+            with self.stat_lock:
+                self.win_frames += 1
+                self.win_gpu += res["gpu"]
         except Exception:
-            logger.error(f"post-processing failed {job.uid}/{name}: {traceback.format_exc()}")
+            logger.error(f"booking the result failed {job.uid}/{name}: {traceback.format_exc()}")
+
+    def _live_image_from_file(self, path, cam, *args):
+        img = cv2.imread(path)
+        if img is not None:
+            self._write_live_image(cam, img, *args)
 
     # ---- live dashboard image ----
     def _write_live_image(self, cam, img, boxes, counts, severity, distance):
@@ -550,84 +829,73 @@ class Processor:
         except Exception:
             logger.error(f"live image write failed: {traceback.format_exc()}")
 
-    # ---- decode worker: read JPEG + DefaultPredictor preprocessing ----
-    def _load(self, path):
-        img = cv2.imread(path)
-        if img is None:
-            return None, None
-        return img, self.engine.preprocess(img)
-
-    # ---- GPU with fallback ----
-    def _infer(self, imgs, resized):
-        try:
-            return self.engine.infer(imgs, resized)
-        except Exception:
-            logger.error(f"batch inference failed ({len(imgs)} frames), retrying one by one: "
-                         f"{traceback.format_exc()}")
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            out = []
-            for im, rs in zip(imgs, resized):
-                try:
-                    out.append(self.engine.infer([im], [rs])[0])
-                except Exception:
-                    logger.error(f"single-frame inference failed: {traceback.format_exc()}")
-                    out.append(None)
-            return out
-
-    def run(self, job, items):
-        """Process `items` of `job` completely (decode ahead, GPU in batches,
-        post in parallel). Returns when every item has been post-processed."""
-        if not items:
+    # ---- worker callbacks (worker threads) ----
+    def _on_result(self, task_id, res):
+        with self.cond:
+            task = self.open.get(task_id)
+        if task is None:
             return
-        it = iter(items)
-        inflight = deque()
+        self._commit(task[0], task[1], res)
+        with self.cond:                            # only now may the coil be finalized
+            self.open.pop(task_id, None)
+            self.cond.notify_all()
 
-        def submit_next():
-            item = next(it, None)
-            if item is None:
-                return False
-            path = os.path.join(item[1], item[3])
-            inflight.append((item, self.decode_pool.submit(self._load, path)))
-            return True
-
-        for _ in range(BATCH_SIZE * 3):
-            if not submit_next():
-                break
-
-        post_futs = deque()
-        while inflight:
-            batch = []
-            while inflight and len(batch) < BATCH_SIZE:
-                item, fut = inflight.popleft()
-                submit_next()
-                try:
-                    img, rs = fut.result()
-                except Exception:
-                    img, rs = None, None
-                if img is None:
-                    logger.warning(f"unreadable frame skipped: {os.path.join(item[1], item[3])}")
+    def _on_lost(self, task_ids):
+        with self.cond:
+            for t in task_ids:
+                task = self.open.get(t)
+                if task is None:
                     continue
-                batch.append((item, img, rs))
-            if not batch:
+                task[2] += 1
+                if task[2] >= self.MAX_TRIES:
+                    self.open.pop(t)
+                    logger.error(f"frame skipped, its GPU worker died {task[2]} times: "
+                                 f"{task[0].uid}/{task[1][3]}")
+                else:
+                    self.retry.append(t)
+            self.cond.notify_all()
+
+    # ---- run ----
+    def run(self, job, next_item):
+        """Process frames of `job` until next_item() returns None and every
+        frame handed out has been booked."""
+        if self.pipe is not None:
+            def next_task():
+                item = next_item()
+                if item is None:
+                    return None
+                return job.uid, item, lambda res, img: self._commit(job, item, res, img)
+            self.pipe.run(next_task)
+            return
+
+        held = None                                # frame no worker has room for yet
+        while True:
+            with self.cond:
+                if held is None and self.retry:
+                    held = self.retry.popleft()
+            if held is None:
+                item = next_item()
+                if item is not None:
+                    held = next(self.ids)
+                    with self.cond:
+                        self.open[held] = [job, item, 0]
+            if held is not None and self._dispatch(held):
+                held = None
                 continue
+            with self.cond:
+                if held is None and not self.open:
+                    return
+                if not self.retry:
+                    self.cond.wait(0.005)
 
-            t0 = time.time()
-            raws = self._infer([b[1] for b in batch], [b[2] for b in batch])
-            gpu_secs = time.time() - t0
-            with self.stat_lock:
-                self.win_frames += len(batch)
-                self.win_gpu += gpu_secs
-
-            for (item, img, _rs), raw in zip(batch, raws):
-                if raw is None:
-                    continue
-                post_futs.append(self.post_pool.submit(self._post, job, item, img, raw))
-            while len(post_futs) > BATCH_SIZE * 4:          # bound RAM
-                post_futs.popleft().result()
-
-        while post_futs:
-            post_futs.popleft().result()
+    def _dispatch(self, task_id):
+        """Give the frame to the least busy worker; False if all are full."""
+        loads = [(n, w) for n, w in ((w.load(), w) for w in self.workers)
+                 if n is not None and n < BATCH_SIZE * 4]
+        if not loads:
+            return False
+        job, item, _ = self.open[task_id]
+        return min(loads, key=lambda x: x[0])[1].submit(task_id, job.uid, item)
 
     def perf_window(self):
         with self.stat_lock:
@@ -739,6 +1007,8 @@ class Service:
     def __init__(self, engine):
         self.mq = MQTT("logic_single")
         self.mq.subscribe("taloja/capture")
+        self.mq.subscribe(NOTICE_TOPIC)
+        self.last_control = 0.0
         self.proc = Processor(engine, self.mq)
         self.base = os.path.join(L.RAW_PATH, L.LOCATION)
         self.state_lock = Lock()
@@ -848,6 +1118,33 @@ class Service:
                     print(f"STOP received for {roll}", flush=True)
                     logger.info(f"STOP received for {roll}")
 
+    def _handle_notices(self):
+        while True:
+            msg = self.mq.pop(NOTICE_TOPIC)
+            if msg is None:
+                return
+            uid = msg.get("roll_num", "")
+            job = self.live if self.live is not None and self.live.uid == uid else self.backlog.get(uid)
+            if job is not None:              # unknown coil: the folder scan will find it
+                job.announce(msg.get("cam", ""), msg.get("names", []))
+
+    def _live_next(self, job):
+        """Next frame of the live coil, or None if there is none right now.
+        Also keeps START/STOP and the status line going while frames flow."""
+        now = time.time()
+        if now - self.last_control > 0.05:
+            self.last_control = now
+            self._handle_mqtt()
+            self._handle_notices()
+            self._status()
+        if self.live is not job:             # a new coil has started
+            return None
+        if not job.pending:
+            self._handle_notices()
+        if job.scan_due():
+            job.discover()
+        return job.pending.popleft() if job.pending else None
+
     def _maybe_fallback_live(self):
         if not L.LIVE_FALLBACK or self.live is not None:
             return
@@ -867,9 +1164,9 @@ class Service:
         job = self.live
         if job is None:
             return False
-        job.discover(settle=FILE_SETTLE_SECS)    # never read a frame CAPTURE is still writing
-        if job.pending:
-            self.proc.run(job, job.take(LIVE_SLICE_MAX))
+        done = job.done
+        self.proc.run(job, lambda: self._live_next(job))
+        if self.live is not job or job.done > done:
             return True
 
         idle = time.time() - job.last_new
@@ -887,6 +1184,9 @@ class Service:
         if (job.stopped and job.unsettled == 0
                 and time.time() - job.stop_time > STOP_GRACE_SECS
                 and idle > STOP_GRACE_SECS):
+            job.discover()                  # last look before the raw folder is deleted
+            if job.pending or job.unsettled:
+                return True
             with self.state_lock:
                 self.live = None            # live.json writer stops before 'completed'
             finalize(job, self.proc, show_live=True)
@@ -919,7 +1219,8 @@ class Service:
                          key=lambda j: (0 if j.started_as_live else 1, j.uid))[0]
         job.discover(settle=FILE_SETTLE_SECS)
         if job.pending:
-            self.proc.run(job, job.take(BACKLOG_SLICE))
+            items = iter(job.take(BACKLOG_SLICE))
+            self.proc.run(job, lambda: next(items, None))
             return True
         if job.unsettled == 0 and time.time() - job.last_new > STOP_GRACE_SECS:
             finalize(job, self.proc, show_live=False)
@@ -942,7 +1243,7 @@ class Service:
         bl_txt = ", ".join(f"{j.uid}:{j.done}" for j in sorted(backlog, key=lambda j: j.uid)[:4])
         msg = (f"[STATUS] {fps:.1f} fps (gpu {gpu_ms:.0f} ms/frame, batch {BATCH_SIZE}) | "
                f"live: {live_txt} | backlog: {len(backlog)} cycle(s) {bl_txt} | "
-               f"trash_q={self.proc.trash_q.qsize()}")
+               f"trash_q={self.proc.trash_backlog()}")
         print(msg, flush=True)
         logger.info(msg)
 
@@ -951,6 +1252,7 @@ class Service:
         logger.info("SINGLE_LIVE_LOGIC started")
         while True:
             self._handle_mqtt()
+            self._handle_notices()
             self._maybe_fallback_live()
             self._status()
             if self._live_step():
@@ -958,7 +1260,7 @@ class Service:
             self._scan_orphans()
             if self._backlog_step():
                 continue
-            time.sleep(LOOP_SLEEP)
+            time.sleep(LIVE_SLEEP if self.live is not None else LOOP_SLEEP)
 
 
 # =========================================================================
@@ -1098,8 +1400,10 @@ if __name__ == "__main__":
         sys.exit(bench(args.bench, args.n, args.compare,
                        [int(b) for b in args.batches.split(",") if b.strip()]))
 
-    engine = BatchedMaskRCNN()
-    msg = (f"SINGLE_LIVE_LOGIC model ready: {MODEL_TAG} on {engine.device} | FP16={engine.use_amp} "
+    # with SINGLE_GPU_IDS every worker process loads its own model
+    engine = None if GPU_IDS else BatchedMaskRCNN()
+    where = f"worker processes on GPU {GPU_IDS}" if GPU_IDS else str(engine.device)
+    msg = (f"SINGLE_LIVE_LOGIC model ready: {MODEL_TAG} on {where} | FP16={INFER_FP16} "
            f"batch={BATCH_SIZE} decode={DECODE_WORKERS} post={POST_WORKERS} trash={TRASH_WORKERS}")
     print(msg, flush=True)
     logger.info(msg)
