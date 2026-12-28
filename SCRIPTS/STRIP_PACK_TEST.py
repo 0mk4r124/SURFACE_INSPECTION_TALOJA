@@ -115,10 +115,10 @@ def match(a, b, min_iou):
     return pairs, [x for i, x in enumerate(a) if i not in ua], [y for j, y in enumerate(b) if j not in ub]
 
 
-def draw(img, normal, packed, top, height, path):
+def draw(img, normal, packed, top, height, path, tag_b="packed"):
     out = img.copy()
     cv2.rectangle(out, (0, top), (out.shape[1] - 1, top + height), (255, 255, 0), 2)
-    for ds, col, off, tag in ((normal, (0, 255, 0), 0, "normal"), (packed, (0, 0, 255), 6, "packed")):
+    for ds, col, off, tag in ((normal, (0, 255, 0), 0, "normal"), (packed, (0, 0, 255), 6, tag_b)):
         for cls, x1, y1, x2, y2, c in ds:
             cv2.rectangle(out, (x1 - off, y1 - off), (x2 + off, y2 + off), col, 3)
             y = y1 - 14 if tag == "normal" else y2 + 40
