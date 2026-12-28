@@ -267,18 +267,24 @@ def stage_times(engine, batches):
     return {k: 1000 * v / n for k, v in acc.items()}, 1000 * total / n
 
 
-def gpu_state():
-    """Clock, load and OTHER programs using the GPU: they make the speeds too low."""
-    def ask(q):
-        out = subprocess.run(["nvidia-smi", *q, "--format=csv,noheader"], capture_output=True, text=True, timeout=10)
-        return [x.strip() for x in out.stdout.splitlines() if x.strip()]
+def ask_gpu(query):
     try:
-        state = "; ".join(ask([f"--id={S.GPU_ID}", "--query-gpu=pstate,clocks.sm,clocks.max.sm,power.draw,temperature.gpu"]))
-        others = [x for x in ask([f"--id={S.GPU_ID}", "--query-compute-apps=pid,name,used_memory"])
-                  if not x.startswith(f"{os.getpid()},")]
-        return f"{state} | " + ("ALSO RUNNING: " + "; ".join(others) if others else "no other compute program")
-    except (OSError, subprocess.SubprocessError) as e:
-        return f"unknown ({e})"
+        out = subprocess.run(["nvidia-smi", f"--id={S.GPU_ID}", query, "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [x.strip() for x in out.stdout.splitlines() if x.strip()]
+
+
+def other_programs():
+    """Compute programs of others on this GPU (e.g. the Logic service)."""
+    return [x for x in ask_gpu("--query-compute-apps=pid,name,used_memory") if not x.startswith(f"{os.getpid()},")]
+
+
+def gpu_state():
+    state = "; ".join(ask_gpu("--query-gpu=pstate,clocks.sm,clocks.max.sm,power.draw,temperature.gpu")) or "unknown"
+    others = other_programs()
+    return f"{state} | " + ("ALSO RUNNING: " + "; ".join(others) if others else "no other compute program")
 
 
 def input_shape(engine, imgs, rs):
@@ -300,9 +306,18 @@ def main():
                     help="leave out the first frames (older CAPTURE saved ~300 frames from before START)")
     ap.add_argument("--boxes", type=int, default=300, help="candidate boxes per image for the 'boxes' variant")
     ap.add_argument("--secs", type=float, default=6, help="seconds per speed measurement")
+    ap.add_argument("--share-gpu", action="store_true",
+                    help="run although another program uses the GPU (speeds are then wrong, and it is slowed down)")
     ap.add_argument("--iou", type=float, default=0.5, help="overlap that counts as the same defect")
     ap.add_argument("--out", help="output folder (default DEBUGS/TEMP_IMG/FAST_MODEL)")
     args = ap.parse_args()
+
+    others = other_programs()
+    if others and not args.share_gpu:
+        print("Another program is using the GPU: " + "; ".join(others))
+        print("The speeds would be wrong and that program would be slowed down.")
+        print("Stop Logic in MANAGE when no coil is running, then start this test again.")
+        return 1
 
     files = sorted((f for f in os.listdir(args.folder) if f.lower().endswith((".jpg", ".jpeg", ".png"))),
                    key=S.frame_key)
