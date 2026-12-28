@@ -31,7 +31,7 @@ TRASH_PATH = os.path.join(BASE_FILE_PATH, "DEBUGS", "TRASH")
 LOGS_PATH = os.path.join(BASE_FILE_PATH, "DEBUGS", "LOGS")
 LIVE_JSON_PATH = os.path.join(BASE_FILE_PATH, "DEBUGS", "TEMP_JSON", "live.json")
 
-# Database configuration
+# Database_configuration
 db_user = os.environ.get('db_user', "root")
 db_pass = os.environ.get('db_pass', "insightzz@123")
 db_host = os.environ.get('db_host', "127.0.0.1")
